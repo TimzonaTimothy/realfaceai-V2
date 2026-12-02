@@ -1295,6 +1295,7 @@ class _RealtimeStreamScreenState extends State<RealtimeStreamScreen> {
   InAppWebViewController? _webViewController;
 
   Timer? _heartbeatTimer;
+  int _heartbeatIntervalSeconds = 10;
 
   // ── Assets (loaded once at boot) ──────────────────────────────────────────
   String _logoBase64 = '';
@@ -1330,6 +1331,15 @@ class _RealtimeStreamScreenState extends State<RealtimeStreamScreen> {
     _sseClients.clear();
     _server?.close(force: true);
     super.dispose();
+  }
+
+  Future<void> _saveCameraPreference(String label) async {
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      await preferences.setString(_cameraPreferenceKey, label);
+    } catch (error) {
+      debugPrint('[RealtimeScreen] Could not save camera preference: $error');
+    }
   }
 
   // ── Load assets ───────────────────────────────────────────────────────────
@@ -1409,7 +1419,8 @@ class _RealtimeStreamScreenState extends State<RealtimeStreamScreen> {
         prompt: widget.prompt,
       );
       final code = result['statusCode'];
-      if (code != null && code != 200) {
+      if (code != 200) {
+        _syncRejectedBalance(result);
         throw Exception(result['error'] ?? 'Failed to get stream token.');
       }
       _applyStreamConfig(result);
@@ -1462,6 +1473,8 @@ class _RealtimeStreamScreenState extends State<RealtimeStreamScreen> {
     if (model is String && model.isNotEmpty) _modelId = model;
     final prompt = result['prompt'];
     if (prompt is String && prompt.isNotEmpty) _facePrompt = prompt;
+    final interval = result['heartbeat_interval_s'];
+    if (interval is int && interval > 0) _heartbeatIntervalSeconds = interval;
     final enhance = result['enhance'];
     if (enhance is bool) _promptEnhance = enhance;
   }
@@ -1469,26 +1482,26 @@ class _RealtimeStreamScreenState extends State<RealtimeStreamScreen> {
   // ── Heartbeat (deducts credits on backend every 10 s) ─────────────────────
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
-    _heartbeatTimer =
-        Timer.periodic(const Duration(seconds: 10), (timer) async {
+    _heartbeatTimer = Timer.periodic(
+        Duration(seconds: _heartbeatIntervalSeconds), (timer) async {
       try {
-        final result = await ApiService.instance.streamHeartbeat();
+        final result = await ApiService.instance
+            .streamHeartbeat()
+            .timeout(const Duration(seconds: 8));
         if (!mounted || timer != _heartbeatTimer) return;
-        // Stop on: out of credits (402), account frozen/suspended (403) or
-        // build no longer supported (426). The server sends stop:true in all
-        // of these; the status check is a belt-and-braces fallback.
         final code = result['statusCode'];
-        final stop = result['stop'] == true || code == 403 || code == 426;
         final newCredits = (result['credits_remaining'] as num?)?.toDouble();
+        final stop = result['stop'] == true || code != 200 || newCredits == null;
         if (newCredits != null) {
           _creditsRemaining = newCredits;
           context.read<AuthProvider>().updateCredits(newCredits);
-          _pushCreditsUpdate();
+          if (!stop) _pushCreditsUpdate();
         }
         if (stop) {
           final reason = code == 402
               ? 'You ran out of credits. Top up to keep streaming.'
-              : (result['error'] as String?) ?? 'The server ended the session.';
+              : (result['error'] as String?) ??
+                  'Could not verify your stream credits. Please try again.';
           debugPrint('[RealtimeScreen] heartbeat stopped the stream '
               '(HTTP $code): $reason');
           _stopPage(reason);
@@ -1496,6 +1509,9 @@ class _RealtimeStreamScreenState extends State<RealtimeStreamScreen> {
         }
       } catch (e) {
         debugPrint('[RealtimeScreen] heartbeat failed: $e');
+        if (!mounted || timer != _heartbeatTimer) return;
+        _stopPage('Could not verify your stream credits. Please try again.');
+        _stopHeartbeat();
       }
     });
   }
@@ -1517,8 +1533,11 @@ class _RealtimeStreamScreenState extends State<RealtimeStreamScreen> {
   int? get _remainingSeconds {
     final credits = _creditsRemaining;
     if (credits == null) return null;
-    if (credits <= 0 || _creditsPerSecond <= 0) return 0;
-    return (credits / _creditsPerSecond).floor();
+    if (_creditsPerSecond <= 0) return null;
+    final creditsPerBlock = _creditsPerSecond * _heartbeatIntervalSeconds;
+    final remainingBlocks = (credits / creditsPerBlock).floor();
+    // Token issuance and each successful heartbeat prepay one block.
+    return (remainingBlocks + 1) * _heartbeatIntervalSeconds;
   }
 
   void _pushCreditsUpdate() {
@@ -1534,24 +1553,37 @@ class _RealtimeStreamScreenState extends State<RealtimeStreamScreen> {
     _pushCreditsUpdate();
   }
 
+  void _syncRejectedBalance(Map<String, dynamic> result) {
+    final available = (result['available'] as num?)?.toDouble();
+    if (mounted && result['statusCode'] == 402 && available != null) {
+      context.read<AuthProvider>().updateCredits(available);
+    }
+  }
+
   /// An explicit retry needs a fresh token for the reloaded page.
-  Future<void> _refreshStreamForRetry() async {
-    if (!mounted) return;
+  Future<String?> _refreshStreamForRetry() async {
     try {
       final result = await ApiService.instance.getRealtimeToken(
         faceImageBase64: widget.faceImageBase64,
       );
-      if (mounted && result['statusCode'] == 200) {
-        _applyStreamConfig(result);
-        _streamToken = result['token'] as String;
-        _creditsRemaining = (result['credits_remaining'] as num?)?.toDouble();
-        _creditsPerSecond =
-            (result['credits_per_second'] as num?)?.toDouble() ?? 2.0;
-        if (_creditsRemaining case final credits?) {
-          context.read<AuthProvider>().updateCredits(credits);
-        }
+      if (!mounted) return null;
+      if (result['statusCode'] != 200) {
+        _syncRejectedBalance(result);
+        return ErrorHandler.sanitize(
+            Exception(result['error'] ?? 'Failed to get stream token.'));
       }
-    } catch (_) {}
+      _applyStreamConfig(result);
+      _streamToken = result['token'] as String;
+      _creditsRemaining = (result['credits_remaining'] as num?)?.toDouble();
+      _creditsPerSecond =
+          (result['credits_per_second'] as num?)?.toDouble() ?? 2.0;
+      if (_creditsRemaining case final credits?) {
+        context.read<AuthProvider>().updateCredits(credits);
+      }
+      return null;
+    } catch (error) {
+      return ErrorHandler.sanitize(error);
+    }
   }
 
   void _onPageBack() {
@@ -2145,8 +2177,22 @@ const SERVER   = 'http://127.0.0.1:$port';
 const IS_WINDOWS = $windowsJs;
 let preferredCameraLabel = '$preferredCamera';
 
-function notifyApp(name, arg) {
-  return window.flutter_inappwebview?.callHandler(name, arg);
+function notifyApp(name, ...args) {
+  return window.flutter_inappwebview?.callHandler?.(name, ...args);
+}
+
+async function confirmAppAction(name, ...args) {
+  let timeout;
+  try {
+    return (await Promise.race([
+      notifyApp(name, ...args),
+      new Promise(resolve => { timeout = setTimeout(() => resolve(false), 3000); }),
+    ])) === true;
+  } catch (_) {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 // ── Camera ────────────────────────────────────────────────────────────────────
@@ -2377,10 +2423,13 @@ window.toggleObs = function() {
 
 window.copyObsUrl = async function() {
   let copied = false;
-  try { copied = (await notifyApp('copyObsUrl')) === true; }
-  catch (_) {}
-  if (!_obsRelayActive) return;
-  if (!copied) obsUrlInput.select();
+  const url = obsUrlInput.value;
+  // Run the browser fallback during the click, while it has clipboard access.
+  obsUrlInput.focus();
+  obsUrlInput.select();
+  try { copied = document.execCommand('copy'); } catch (_) {}
+  if (!copied) copied = await confirmAppAction('copyObsUrl');
+  if (!_obsRelayActive || obsUrlInput.value !== url) return;
   obsCopyStatus.textContent = copied ? 'URL copied' : 'Copy the selected URL manually.';
   obsCopyStatus.hidden = false;
 };
@@ -2532,8 +2581,9 @@ window.updateStreamCredits = function(credits, seconds) {
 };
 
 // First AI frame is on screen: start the clock, billing and OBS.
-function onFirstOutput() {
+async function onFirstOutput() {
   _sessionStarted = true;
+  const session = realtime;
   if (window._remoteWatchdog) { clearTimeout(window._remoteWatchdog); window._remoteWatchdog = null; }
   console.log('[Stream] AI video playing at ' + remoteVideo.videoWidth + 'x' + remoteVideo.videoHeight);
   remotePh.style.display = 'none';
@@ -2554,7 +2604,10 @@ function onFirstOutput() {
   if (FACE_URL && FACE_URL.length > 0) applyFaceBtn.classList.add('visible');
 
   preferredCameraLabel = localStream?.getVideoTracks()[0]?.label || preferredCameraLabel;
-  notifyApp('onStreamStarted', preferredCameraLabel);
+  const billingStarted = await confirmAppAction('onStreamStarted', preferredCameraLabel);
+  if (realtime === session && !billingStarted) {
+    stopStream('Could not start stream billing. Please try again.');
+  }
 }
 
 // ── START ─────────────────────────────────────────────────────────────────────
@@ -2695,7 +2748,9 @@ window.stopStream = function(reason) {
 window.retryStream = function() {
   const retryButton = document.getElementById('retryBtn');
   retryButton.disabled = true;
-  Promise.resolve(notifyApp('onStreamRetry')).finally(() => {
+  Promise.resolve(notifyApp('onStreamRetry')).then(error => {
+    if (typeof error === 'string' && error) showError(error);
+  }).finally(() => {
     retryButton.disabled = false;
   });
 };
@@ -2800,19 +2855,13 @@ window.addEventListener('load', function() {
                   callback: (args) async {
                     _onPageStarted();
                     final label = args.isEmpty ? null : args.first;
-                    if (label is! String ||
-                        label.isEmpty ||
-                        label == _preferredCameraLabel) {
-                      return;
+                    if (label is String &&
+                        label.isNotEmpty &&
+                        label != _preferredCameraLabel) {
+                      _preferredCameraLabel = label;
+                      unawaited(_saveCameraPreference(label));
                     }
-                    _preferredCameraLabel = label;
-                    try {
-                      final preferences = await SharedPreferences.getInstance();
-                      await preferences.setString(_cameraPreferenceKey, label);
-                    } catch (error) {
-                      debugPrint(
-                          '[RealtimeScreen] Could not save camera preference: $error');
-                    }
+                    return _heartbeatTimer?.isActive == true;
                   },
                 );
 
@@ -2851,11 +2900,11 @@ window.addEventListener('load', function() {
                   handlerName: 'onStreamRetry',
                   callback: (_) async {
                     _stopHeartbeat();
-                    await _refreshStreamForRetry();
-                    // Reload the WebView — new token will be baked into fresh HTML
-                    if (mounted && _phase == _Phase.ready) {
+                    final error = await _refreshStreamForRetry();
+                    if (error == null && mounted && _phase == _Phase.ready) {
                       await controller.reload();
                     }
+                    return error;
                   },
                 );
               },
